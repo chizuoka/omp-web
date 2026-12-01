@@ -349,6 +349,73 @@ curl -s "http://127.0.0.1:30156/_next/static/chunks/app/page-6e485bc84d2f08fe.js
 Stop the test instance afterwards (`omp-web.exe`, the `node.exe` child, and the
 `bun.exe --bun .../next/dist/bin/next start` child).
 
+## Running it as a service (Windows, Task Scheduler)
+
+The web UI is a long-lived service: it has to come back after a reboot and
+run unattended. `scripts/omp-web-task` registers it as a scheduled task.
+
+```bash
+# register and start
+scripts/omp-web-task install --port 30141 --allowed-host <the-host-you-browse>
+
+# is it running?
+scripts/omp-web-task status
+
+# unregister and stop
+scripts/omp-web-task remove
+```
+
+`--allowed-host` is the value of `OMP_WEB_ALLOWED_HOSTS`: the `Host` header
+the UI accepts. It must match the hostname in the browser, or the UI answers
+403. It defaults to `127.0.0.1`.
+
+### Why the task does not run the `.cmd` directly
+
+Registering the wrapper as the task action draws a **real console window** on
+the desktop, and it stays open for the life of the service. A `cmd.exe`
+action under an Interactive principal always gets one.
+
+`powershell.exe -WindowStyle Hidden` does **not** fix it: it hides the
+PowerShell window, but the console it creates is real and still appears
+(measured 2026-12-01 — a visible `PseudoConsoleWindow`, hosted by Windows
+Terminal).
+
+So the task action is a hidden launcher instead: `scripts/omp-web-hidden-launch`
+writes a `.vbs` that runs the wrapper with `SW_HIDE` (window style 0) and
+waits for it. The console is created hidden and never drawn, the task state
+still tracks the service, and `LastTaskResult` is still the wrapper's exit
+code.
+
+### The launcher's two jobs
+
+1. **Hide the console** — `WScript.Shell.Run` with window style 0 passes
+   `SW_HIDE` in the child's STARTUPINFO.
+2. **Reclaim an orphan.** Task Scheduler stops the **action** process only, so
+   killing the launcher leaves the wrapper's `cmd.exe` running — and that
+   orphan keeps the port. The next start then dies of "address in use" and
+   Task Scheduler restarts it, forever. The launcher sweeps any stale
+   `cmd.exe` for the same wrapper before it starts.
+
+The same reasoning applies to any Windows service installed this way. The
+Orca fleet repo has the equivalent helper (`scripts/orca-win-hidden-launch`)
+and the full write-up in `docs/windows-startup-terminal-audit.md`.
+
+### Traps
+
+- **An em dash in a PowerShell heredoc breaks it.** Windows PowerShell reads
+  the UTF-8 file as ANSI, the em dash becomes a smart quote, and the string
+  terminates early — the symptom is `Missing closing '}'` pointing at the
+  line. Keep PowerShell heredoc content ASCII.
+- **In WQL, `LIKE` treats the backslash as an escape character**, so a
+  Windows path in a `LIKE` pattern never matches. The launcher filters with
+  `InStr` in VBScript instead. Also, `ExecQuery` returns a collection you
+  enumerate **directly** — it has no `.Processes` member, and
+  `On Error Resume Next` swallows that error, so the sweep silently finds
+  nothing.
+- **`Register-ScheduledTask -Force` does not replace a running instance**,
+  and a `Start-ScheduledTask` on a task that is already `Running` is
+  silently dropped. The installer stops the task first.
+
 ## SDK versions
 
 The fork declares `@oh-my-pi/pi-*` at `~18.10.4`. That resolves to a **nested**

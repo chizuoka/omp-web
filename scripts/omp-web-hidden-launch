@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# omp-web-hidden-launch — generate a HIDDEN launcher for a Windows .cmd wrapper.
+#
+# WHY THIS EXISTS
+# ---------------
+# A Task Scheduler action that runs `cmd.exe` under an INTERACTIVE principal
+# gets a REAL console window on the desktop, and it stays open for the life
+# of the service. With Windows Terminal as the console host, the window
+# appears as a terminal window.
+#
+# `powershell.exe -WindowStyle Hidden` does NOT solve it: it hides the
+# PowerShell window, but the console it creates is a real one that is shown
+# and then hidden — it still appears on the desktop.
+#
+# The launcher runs the wrapper with window style 0 (`SW_HIDE`), which passes
+# SW_HIDE in the child's STARTUPINFO, so the console is created hidden and
+# never drawn. It also WAITS for the wrapper, so:
+#
+#   * the task stays `Running` for as long as the service does;
+#   * `LastTaskResult` is still the wrapper's exit code (`WScript.Quit rc`).
+#
+# The launcher is also self-healing: it reclaims an ORPHANED instance of the
+# same wrapper before starting, because Task Scheduler stops the ACTION
+# process only — killing the launcher leaves the wrapper's cmd.exe running,
+# and that orphan keeps the port, so the next start would die of "address in
+# use" and restart forever.
+#
+# Usage
+# -----
+#   omp-web-hidden-launch <wrapper.cmd>            # write the launcher
+#   omp-web-hidden-launch <wrapper.cmd> --out <f>  # write it somewhere else
+#
+# Prints the WINDOWS path of the launcher on stdout.
+#
+# Platform: Windows only.
+
+set -euo pipefail
+
+usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+TARGET=""
+OUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) OUT="${2:?--out needs a path}"; shift 2 ;;
+    -h|--help|help) usage ;;
+    --*) printf 'error: unknown option %s\n' "$1" >&2; exit 2 ;;
+    *)
+      [[ -z "$TARGET" ]] || { printf 'error: one wrapper only\n' >&2; exit 2; }
+      TARGET="$1"; shift
+      ;;
+  esac
+done
+[[ -n "$TARGET" ]] || usage
+[[ -f "$TARGET" ]] || { printf 'error: no such wrapper: %s\n' "$TARGET" >&2; exit 3; }
+
+TARGET_WIN="$(cygpath -w "$TARGET" 2>/dev/null || printf '%s' "$TARGET")"
+TARGET_DIR="$(dirname "$TARGET")"
+TARGET_BASE="$(basename "$TARGET")"
+[[ -n "$OUT" ]] || OUT="$TARGET_DIR/${TARGET_BASE%.*}.launch.vbs"
+
+# The launcher is written by bash, never by PowerShell: the .vbs has to
+# survive three quoting layers (bash, VBScript, cmd.exe) and PowerShell
+# adds a fourth. The heredoc is quoted so bash substitutes nothing, and only
+# the one path placeholder is filled with sed.
+mkdir -p "$(dirname "$OUT")"
+TMP="$OUT.tmp"
+cat > "$TMP" <<'VBS_EOF'
+' Hidden launcher: runs a .cmd wrapper with SW_HIDE so no console window is
+' drawn, waits for it, and exits with the wrapper's exit code.
+'
+' It also reclaims an ORPHANED instance of the same wrapper before starting.
+' Task Scheduler stops the ACTION process only, so if this launcher is killed
+' while the wrapper is running, the wrapper's cmd.exe survives and keeps the
+' port. Task Scheduler then restarts the launcher, whose new wrapper dies of
+' "address in use" - and it restarts again, forever. Sweeping the stale
+' instance first breaks that loop.
+'
+' Written by scripts/omp-web-hidden-launch.
+Option Explicit
+
+Dim sh, svc, svc2, coll, p, target, cmdline, rc
+
+target = "__TARGET__"
+
+' Kill any cmd.exe already running THIS wrapper. The child is started after
+' this sweep, so it cannot be one of the victims.
+'
+' TWO TRAPS:
+'   * the match is done with InStr, NOT a WQL LIKE - in WQL the backslash is
+'     the escape character, so a Windows path in a LIKE pattern never matches;
+'   * the result of ExecQuery is enumerated DIRECTLY. It has no .Processes
+'     member, so `For Each p In coll.Processes` raises "Object doesn't
+'     support this property or method" - and with On Error Resume Next that
+'     error is swallowed and the sweep finds nothing at all.
+'
+' The PIDs are collected FIRST and killed afterwards, because killing a
+' process invalidates the enumeration it came from.
+Set sh = CreateObject("WScript.Shell")
+On Error Resume Next
+Set svc = GetObject("winmgmts:\\.\root\cimv2")
+Set svc2 = svc.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='cmd.exe'")
+For Each p In svc2
+  If InStr(p.CommandLine, target) > 0 Then
+    coll = coll & p.ProcessId & " "
+  End If
+Next
+On Error GoTo 0
+If Len(coll) > 0 Then
+  For Each p In Split(Trim(coll), " ")
+    sh.Run "taskkill /F /T /PID " & p, 0, True
+  Next
+End If
+
+' cmd.exe /s /c with the target wrapped in doubled quotes is the form that
+' survives a path containing spaces.
+cmdline = "cmd.exe /d /s /c " & Chr(34) & Chr(34) & target & Chr(34) & Chr(34)
+rc = sh.Run(cmdline, 0, True)
+WScript.Quit rc
+VBS_EOF
+
+# The path is a Windows path, so the backslash is a sed metacharacter.
+esc="$(printf '%s' "$TARGET_WIN" | sed 's/[&|\\]/\\&/g')"
+sed -i "s|__TARGET__|$esc|g" "$TMP"
+# A .vbs with LF endings runs, but CRLF is what the other wrappers here use.
+if command -v unix2dos >/dev/null 2>&1; then
+  unix2dos "$TMP" >/dev/null 2>&1 || true
+else
+  sed -i 's/$/\r/' "$TMP"
+fi
+mv -f "$TMP" "$OUT"
+
+cygpath -w "$OUT" 2>/dev/null || printf '%s' "$OUT"

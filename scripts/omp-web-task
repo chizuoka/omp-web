@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# omp-web-task — register omp-web as a hidden Windows scheduled task.
+#
+# WHY THIS EXISTS
+# ---------------
+# omp-web on Windows is a long-lived service: it has to come back after a
+# reboot, and it is meant to run unattended.
+#
+# Registering it the obvious way —
+#
+#   powershell.exe -WindowStyle Hidden -Command "& '...\omp-web.cmd' --no-open ..."
+#
+# — does NOT hide it. PowerShell's -WindowStyle Hidden hides the PowerShell
+# window, but the console it creates is a real one, and it still appears on
+# the desktop as a console window (measured 2026-12-01: a visible
+# PseudoConsoleWindow, hosted by Windows Terminal).
+#
+# A cmd.exe action under an Interactive principal has the same problem, and
+# worse: the window stays open for the life of the service.
+#
+# This script registers a HIDDEN LAUNCHER instead: a .vbs that runs the
+# wrapper with SW_HIDE (window style 0), so the console is created hidden and
+# never drawn, and WAITS for it, so the task state still tracks the service
+# and the exit code still reaches LastTaskResult.
+#
+# Usage
+# -----
+#   omp-web-task install [--port <port>] [--host <allowed-host>]
+#   omp-web-task status
+#   omp-web-task remove
+#
+# Defaults: port 30141, allowed-host 127.0.0.1.
+#
+# --allowed-host is the value of OMP_WEB_ALLOWED_HOSTS, i.e. the Host header
+# the web UI accepts. Set it to the hostname the browser actually uses, or
+# the UI answers 403.
+#
+# Exit codes
+# ----------
+#   0 success   2 bad usage   3 not installed / not serving
+#
+# Platform
+# --------
+# Windows only — this is a Task Scheduler problem.
+
+set -euo pipefail
+
+PORT="${OMP_WEB_PORT:-30141}"
+ALLOWED_HOST="${OMP_WEB_ALLOWED_HOSTS:-127.0.0.1}"
+TASK_NAME="omp-web"
+MODE=""
+WRAPPER_DIR="${LOCALAPPDATA:-/tmp}/omp-web"
+WRAPPER_PATH="$WRAPPER_DIR/run-omp-web.cmd"
+LAUNCHER_PATH="$WRAPPER_DIR/run-omp-web.launch.vbs"
+
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+die() { printf 'error: %s\n' "$*" >&2; exit "${2:-3}"; }
+info() { printf '%s\n' "$*" >&2; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port) PORT="${2:?--port needs a number}"; shift 2 ;;
+    --allowed-host) ALLOWED_HOST="${2:?--allowed-host needs a host}"; shift 2 ;;
+    --task-name) TASK_NAME="${2:?--task-name needs a name}"; shift 2 ;;
+    -h|--help|help) usage ;;
+    install|status|remove) MODE="$1"; shift ;;
+    *) die "unknown argument '$1'" 2 ;;
+  esac
+done
+[[ -n "$MODE" ]] || usage
+[[ "$PORT" =~ ^[0-9]+$ ]] || die "--port must be a whole number" 2
+
+command -v powershell.exe >/dev/null 2>&1 || die "powershell.exe not found - this only applies on Windows" 2
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+# The launcher generator. It lives here so this script is self-contained:
+# a colleague cloning this repo gets a working task installer with no
+# dependency on another repository.
+LAUNCH_HELPER="$REPO_ROOT/scripts/omp-web-hidden-launch"
+[[ -x "$LAUNCH_HELPER" ]] || die "launcher helper not found at $LAUNCH_HELPER" 3
+
+# The npm/bun global launcher for omp-web. It is what the task runs.
+OMP_WEB_BIN="${OMP_WEB_BIN:-}"
+if [[ -z "$OMP_WEB_BIN" ]]; then
+  for cand in "$APPDATA/npm/omp-web.cmd" "/c/Program Files/nodejs/omp-web.cmd" \
+              "$LOCALAPPDATA/bun/bin/omp-web.exe"; do
+    if [[ -f "$cand" ]]; then OMP_WEB_BIN="$cand"; break; fi
+  done
+fi
+[[ -n "$OMP_WEB_BIN" ]] || die "omp-web launcher not found - install omp-web first (see docs/INSTALL-FORK.md)" 3
+
+WRAPPER_WIN="$(cygpath -w "$WRAPPER_PATH" 2>/dev/null || printf '%s' "$WRAPPER_PATH")"
+LAUNCHER_WIN="$(cygpath -w "$LAUNCHER_PATH" 2>/dev/null || printf '%s' "$LAUNCHER_PATH")"
+BIN_WIN="$(cygpath -w "$OMP_WEB_BIN" 2>/dev/null || printf '%s' "$OMP_WEB_BIN")"
+
+# --------------------------------------------------------------------------
+# Write the wrapper
+# --------------------------------------------------------------------------
+#
+# Written by bash, not by PowerShell: the .cmd has to survive three quoting
+# layers (bash, cmd.exe, the npm shim) and PowerShell would add a fourth.
+write_wrapper() {
+  mkdir -p "$WRAPPER_DIR"
+  local tmp="$WRAPPER_PATH.tmp"
+  cat > "$tmp" <<'WRAPPER_EOF'
+@echo off
+rem Starts the omp web UI.
+rem
+rem The task action must NOT be this .cmd: a cmd.exe action under an
+rem Interactive principal draws a real console window, and it stays open
+rem for the life of the service. The task runs the hidden launcher
+rem (run-omp-web.launch.vbs) instead, which starts this wrapper with
+rem SW_HIDE.
+rem
+rem `powershell -WindowStyle Hidden` is NOT equivalent - it hides the
+rem PowerShell window but the console it creates is real and still appears.
+setlocal
+set "OMP_WEB_ALLOWED_HOSTS=__HOST__"
+cd /d "%USERPROFILE%"
+"__BIN__" --no-open --port __PORT__ --hostname 127.0.0.1 >> "%USERPROFILE%\.omp-web.log" 2>&1
+exit /b %ERRORLEVEL%
+WRAPPER_EOF
+  local bin_escaped host_escaped
+  bin_escaped="$(printf '%s' "$BIN_WIN" | sed 's/[&|\\]/\\&/g')"
+  host_escaped="$(printf '%s' "$ALLOWED_HOST" | sed 's/[&|\\]/\\&/g')"
+  sed -i "s|__BIN__|$bin_escaped|g; s|__HOST__|$host_escaped|g; s|__PORT__|$PORT|g" "$tmp"
+  # A .cmd with LF endings still runs, but CRLF is what cmd.exe writes.
+  if command -v unix2dos >/dev/null 2>&1; then
+    unix2dos "$tmp" >/dev/null 2>&1 || true
+  else
+    sed -i 's/$/\r/' "$tmp"
+  fi
+  mv -f "$tmp" "$WRAPPER_PATH"
+}
+
+PS1="$(mktemp --suffix=.ps1)"
+trap 'rm -f "$PS1"' EXIT
+PS1_WIN="$(cygpath -w "$PS1" 2>/dev/null || printf '%s' "$PS1")"
+
+cat > "$PS1" <<'PSEOF'
+param(
+  [Parameter(Mandatory = $true)][string]$Mode,
+  [Parameter(Mandatory = $true)][string]$TaskName,
+  [Parameter(Mandatory = $true)][int]$Port,
+  [Parameter(Mandatory = $true)][string]$WrapperPath,
+  [Parameter(Mandatory = $true)][string]$LauncherPath
+)
+
+$ErrorActionPreference = 'Stop'
+
+# The task action is the HIDDEN LAUNCHER, not the .cmd. A cmd.exe action
+# under an Interactive principal draws a real console window on the desktop
+# and keeps it open for the life of the service.
+$Wscript = 'C:\Windows\System32\wscript.exe'
+
+function Stop-Tree([string]$Path) {
+  # Kill the wrapper's cmd.exe WITH ITS CHILDREN, while the cmd.exe is still
+  # alive.
+  #
+  # ORDER MATTERS. Task Scheduler stops the ACTION process only. Stopping the
+  # task kills the launcher but leaves the wrapper's cmd.exe running as an
+  # ORPHAN - and that orphan keeps the port, so the next start dies of
+  # "address in use" while the old instance still answers. Once the cmd.exe
+  # is gone there is nothing left to match on, so the tree has to go FIRST.
+  Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -eq 'cmd.exe' -and $_.CommandLine -and $_.CommandLine.Contains($Path)
+  } | ForEach-Object {
+    cmd.exe /c "taskkill /F /T /PID $($_.ProcessId)" 2>&1 | Out-Null
+  }
+  Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -eq 'wscript.exe' -and $_.CommandLine -and $_.CommandLine.Contains($LauncherPath)
+  } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+}
+
+switch ($Mode) {
+  'install' {
+    # The tree goes FIRST, while its cmd.exe is still alive, for the reason
+    # above.
+    Stop-Tree $WrapperPath
+
+    $action    = New-ScheduledTaskAction -Execute $Wscript -Argument ('"' + $LauncherPath + '"')
+    $trigger   = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    # ExecutionTimeLimit 0 (unlimited): the default PT72H would kill the UI
+    # after three days. The battery flags default to TRUE and kill it on
+    # battery. RestartCount brings it back after a crash.
+    $settings  = New-ScheduledTaskSettingsSet `
+      -ExecutionTimeLimit ([TimeSpan]::Zero) `
+      -RestartCount 3 `
+      -RestartInterval (New-TimeSpan -Minutes 1) `
+      -MultipleInstances IgnoreNew `
+      -AllowStartIfOnBatteries `
+      -DontStopIfGoingOnBatteries
+
+    # Stop before re-registering: Register-ScheduledTask -Force does NOT
+    # replace a running instance, and a Start on a task that is already
+    # Running is silently dropped because of IgnoreNew.
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+      ForEach-Object {
+        Write-Output "stopped orphan pid $($_.OwningProcess) on port $Port"
+        cmd.exe /c "taskkill /F /T /PID $($_.OwningProcess)" 2>&1 | Out-Null
+      }
+
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName $TaskName
+    Write-Output "installed task: $TaskName"
+    Write-Output "wrapper: $WrapperPath"
+    Write-Output "launcher: $LauncherPath (hidden - no console window)"
+    break
+  }
+  'status' {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $state = if ($task) { $task.State } else { 'NotInstalled' }
+    $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
+    $lastResult = if ($info) { $info.LastTaskResult } else { 'n/a' }
+    $listening = $false
+    try {
+      $client = New-Object System.Net.Sockets.TcpClient
+      $client.Connect('127.0.0.1', [int]$Port)
+      $client.Close()
+      $listening = $true
+    } catch { $listening = $false }
+    Write-Output "task=$TaskName state=$state lastResult=$lastResult port=$Port listening=$listening"
+    if ($state -eq 'NotInstalled' -or -not $listening) { exit 3 }
+    break
+  }
+  'remove' {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Stop-Tree $WrapperPath
+    if ($task) {
+      Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+      Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+      Write-Output "removed task: $TaskName"
+    } else {
+      Write-Output "no task named $TaskName"
+    }
+    Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+      ForEach-Object {
+        cmd.exe /c "taskkill /F /T /PID $($_.OwningProcess)" 2>&1 | Out-Null
+      }
+    break
+  }
+  default { Write-Error "unknown mode '$Mode'"; exit 2 }
+}
+PSEOF
+
+case "$MODE" in
+  install)
+    write_wrapper
+    "$LAUNCH_HELPER" "$WRAPPER_PATH" --out "$LAUNCHER_PATH" >/dev/null
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS1_WIN" \
+      -Mode install -TaskName "$TASK_NAME" -Port "$PORT" \
+      -WrapperPath "$WRAPPER_WIN" -LauncherPath "$LAUNCHER_WIN"
+    # The web server compiles on first request, so the first HTTP answer can
+    # take a while. Poll the port, then the HTTP status.
+    for _ in $(seq 1 45); do
+      if curl -s -o /dev/null --max-time 3 "http://127.0.0.1:${PORT}/"; then
+        break
+      fi
+      sleep 1
+    done
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:${PORT}/" || true)"
+    if [[ "$code" == "200" ]]; then
+      info "omp-web installed and serving on http://127.0.0.1:${PORT}"
+    else
+      info "installed, but the web UI did not answer (HTTP ${code:-none}) yet"
+      info "check %USERPROFILE%\\.omp-web.log"
+      exit 3
+    fi
+    ;;
+  status)
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS1_WIN" \
+      -Mode status -TaskName "$TASK_NAME" -Port "$PORT" \
+      -WrapperPath "$WRAPPER_WIN" -LauncherPath "$LAUNCHER_WIN"
+    ;;
+  remove)
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS1_WIN" \
+      -Mode remove -TaskName "$TASK_NAME" -Port "$PORT" \
+      -WrapperPath "$WRAPPER_WIN" -LauncherPath "$LAUNCHER_WIN"
+    info "the web UI stops once the task is gone"
+    ;;
+esac
