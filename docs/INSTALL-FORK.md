@@ -443,9 +443,59 @@ npm copy too:
 npm uninstall -g omp-web
 ```
 
-That fails with `EBUSY` when elevated processes hold the directory (see
-[Troubleshooting](#troubleshooting)). The npm dir's *contents* are always
-removable even while the directory itself is locked, so it can be emptied:
+### The trap repeats — and "the task fails" is not the symptom
+
+The npm copy was emptied on purpose (the commands below), which left an
+**empty** `node_modules/omp-web` directory and **no** `omp-web.cmd` shim. A
+scheduled task pointing at `…\npm\omp-web.cmd` then failed at every logon
+with:
+
+```
+The term 'C:\Users\...\npm\omp-web.cmd' is not recognized
+```
+
+That looks like a broken task. It is not: **the task was fine, the npm
+install was gone.** The obvious repair — `npm install -g omp-web` — makes the
+task work again and reintroduces the shadowing, so the **upstream** package
+serves while the fork's features (the prompt-history browser) silently
+disappear. The repair has to restore the FORK, not any omp-web:
+
+```bash
+# stop whatever is serving (an elevated holder makes npm fail with EBUSY)
+npm install -g "D:/GitRepos/omp/omp-web-0.5.1.tgz"
+
+# the tarball does NOT carry .env - restore them, or the UI answers 403
+cp ~/.bun/install/global/node_modules/omp-web/.env \
+   "$APPDATA/npm/node_modules/omp-web/.env"
+cp ~/.bun/install/global/node_modules/omp-web/.env.local \
+   "$APPDATA/npm/node_modules/omp-web/.env.local"
+```
+
+**Verify which build is serving** — the build ID is the giveaway:
+
+```bash
+cat ~/.bun/install/global/node_modules/omp-web/.next/BUILD_ID
+cat "$APPDATA/npm/node_modules/omp-web/.next/BUILD_ID   # must match
+curl -s http://127.0.0.1:30141/ | grep -oE '/_next/static/chunks/app/page-[A-Za-z0-9]+\.js'
+curl -s "http://127.0.0.1:30141/<that-chunk>" | grep -c data-minimap-node-index
+```
+
+A non-zero count means the fork is serving. Zero means upstream is, whatever
+`which omp-web` says.
+
+The durable fix is to **not have two installs**. `scripts/omp-web-task`
+resolves the launcher in this order — bun first, npm second — so a task
+registered by that script always serves the fork:
+
+```bash
+scripts/omp-web-task install --port 30141 --allowed-host <host>
+```
+
+Override with `OMP_WEB_BIN=...` if a different install is intended.
+
+To remove the npm copy **without** reinstalling it, empty it — the directory
+may be locked by an elevated process, but its *contents* are always
+removable:
 
 ```bash
 cd "$APPDATA/npm/node_modules/omp-web" && rm -rf ./* .next bin public node_modules

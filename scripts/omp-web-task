@@ -81,10 +81,26 @@ LAUNCH_HELPER="$REPO_ROOT/scripts/omp-web-hidden-launch"
 [[ -x "$LAUNCH_HELPER" ]] || die "launcher helper not found at $LAUNCH_HELPER" 3
 
 # The npm/bun global launcher for omp-web. It is what the task runs.
+#
+# This machine has TWO omp-web installs and the npm one shadows bun on PATH.
+# When the npm one is the upstream package, upstream serves and the fork's
+# features disappear without any error - see docs/INSTALL-FORK.md, "A second
+# upstream install under npm global".
 OMP_WEB_BIN="${OMP_WEB_BIN:-}"
 if [[ -z "$OMP_WEB_BIN" ]]; then
-  for cand in "$APPDATA/npm/omp-web.cmd" "/c/Program Files/nodejs/omp-web.cmd" \
-              "$LOCALAPPDATA/bun/bin/omp-web.exe"; do
+  # The BUN launcher comes FIRST, on purpose.
+  #
+  # This machine had two omp-web installs and the npm one shadowed bun on
+  # PATH, so `omp-web` resolved to the npm copy. When the npm copy is the
+  # UPSTREAM package and bun's is the fork, the upstream build serves and
+  # the fork's features (the prompt-history browser) silently disappear -
+  # see docs/INSTALL-FORK.md, "A second upstream install under npm global".
+  #
+  # So: prefer the launcher the fork was installed with. An operator can
+  # still override with OMP_WEB_BIN=... or --bin.
+  for cand in "$HOME/.bun/bin/omp-web.exe" \
+              "$APPDATA/npm/omp-web.cmd" \
+              "/c/Program Files/nodejs/omp-web.cmd"; do
     if [[ -f "$cand" ]]; then OMP_WEB_BIN="$cand"; break; fi
   done
 fi
